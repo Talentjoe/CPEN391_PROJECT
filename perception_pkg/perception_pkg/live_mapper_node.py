@@ -230,7 +230,8 @@ class LiveMapperNode(Node):
                 'sim=True: IMU calibration skipped; pose comes from odometry (gym-compatible).'
             )
 
-        # Match gym_bridge default publishers (reliable, depth 10); BEST_EFFORT does not match.
+        # Match gym_bridge / rosbag2 defaults (reliable, depth 10). BEST_EFFORT does not match
+        # those publishers and odom/scan will not be received during sim or bag playback.
         qos_sensor = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
             history=HistoryPolicy.KEEP_LAST,

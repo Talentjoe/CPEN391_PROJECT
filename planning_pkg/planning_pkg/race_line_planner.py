@@ -560,7 +560,10 @@ class RaceLinePlannerNode(Node):
             if self.latest_pose is not None:
                 pose = self.latest_pose.pose
                 q = pose.orientation
-                pose_yaw = np.arctan2(2.0 * (q.w*q.z + q.x+q.y), 1.0 - 2.0 *(q.y*q.y + q.z*q.z))
+                pose_yaw = np.arctan2(
+                    2.0 * (q.w * q.z + q.x * q.y),
+                    1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+                )
 
                 race_pos, race_yaw, _ = reindex_closed_raceline_by_pose(
                     raceline_xy=self.precomputed_xy,
@@ -576,7 +579,7 @@ class RaceLinePlannerNode(Node):
         path.header.stamp = self.get_clock().now().to_msg()
         path.header.frame_id = self.precomputed_frame_id
 
-        for (x, y), yaw in zip(self.precomputed_xy, self.precomputed_yaw):
+        for (x, y), yaw in zip(race_pos, race_yaw):
             pose = PoseStamped()
             pose.header = path.header
             pose.pose.position.x = float(x)
