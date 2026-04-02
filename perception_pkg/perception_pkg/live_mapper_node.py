@@ -124,6 +124,9 @@ class LiveMapperNode(Node):
                 ('imu_gyro_in_degrees', True),
                 ('gyro_scale', 1.0),
                 ('odom_scale', 1.0),
+                # Multiply twist.linear.x for dead-reckoning when sim=False. Use -1.0 if the
+                # vehicle reports negative longitudinal speed when driving forward (common on real F1TENTH stacks).
+                ('odom_linear_sign', 1.0),
                 ('icp_enabled', False),
                 ('icp_interval_s', 0.5),
                 ('icp_max_iterations', 15),
@@ -186,6 +189,7 @@ class LiveMapperNode(Node):
         self.imu_gyro_in_degrees = bool(self.get_parameter('imu_gyro_in_degrees').value)
         self.gyro_scale = float(self.get_parameter('gyro_scale').value)
         self.odom_scale = float(self.get_parameter('odom_scale').value)
+        self.odom_linear_sign = float(self.get_parameter('odom_linear_sign').value)
 
         self.icp_enabled = bool(self.get_parameter('icp_enabled').value)
         self.icp_interval_s = float(self.get_parameter('icp_interval_s').value)
@@ -262,6 +266,8 @@ class LiveMapperNode(Node):
         if self.sim:
             return
 
+        self.get_logger().info(f'IMU callback: {msg.angular_velocity.z}')
+
         ts = self.msg_time(msg.header.stamp.sec, msg.header.stamp.nanosec)
 
         gyro_z = float(msg.angular_velocity.z)
@@ -289,6 +295,8 @@ class LiveMapperNode(Node):
     def odom_callback(self, msg: Odometry) -> None:
         ts = self.msg_time(msg.header.stamp.sec, msg.header.stamp.nanosec)
 
+        self.get_logger().info(f'ODOM callback: {msg.twist.twist.linear.x}')
+
         if self.sim:
             # Gym odometry is already a consistent map-frame pose; do not dead-reckon from speed.
             self.odom_ready = True
@@ -307,7 +315,7 @@ class LiveMapperNode(Node):
         if self.last_odom_time is not None:
             dt = ts - self.last_odom_time
             if 0.0 < dt < 0.5:
-                speed = float(msg.twist.twist.linear.x)
+                speed = float(msg.twist.twist.linear.x) * self.odom_linear_sign
                 dist_step = speed * dt * self.odom_scale
                 self.fused_pose['x'] += dist_step * math.cos(self.fused_pose['yaw'])
                 self.fused_pose['y'] += dist_step * math.sin(self.fused_pose['yaw'])

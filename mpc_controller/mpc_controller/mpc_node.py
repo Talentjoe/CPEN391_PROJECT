@@ -170,7 +170,7 @@ class MPCNode(Node):
                 ('slack_weight', 12000.0),
 
                 # OpenCV debug
-                ('show_opencv_debug', False),
+                ('show_opencv_debug', True),
                 # When sim=False, publish the same debug canvas as sensor_msgs/Image.
                 ('publish_debug_images', True),
                 ('mpc_debug_image_topic', '/mpc/debug_image'),

@@ -12,6 +12,7 @@ def generate_launch_description():
     scan_topic = LaunchConfiguration('scan_topic')
     scan_max_range_m = LaunchConfiguration('scan_max_range_m')
     map_window_size = LaunchConfiguration('map_window_size')
+    odom_linear_sign = LaunchConfiguration('odom_linear_sign')
 
     return LaunchDescription([
         DeclareLaunchArgument('sim', default_value='false'),
@@ -29,6 +30,12 @@ def generate_launch_description():
             'scan_max_range_m',
             default_value='2.5',
             description='Max LiDAR range (m) used for live mapping; increase for longer sight lines.',
+        ),
+        DeclareLaunchArgument(
+            'odom_linear_sign',
+            default_value='-1.0',
+            description='Multiplier for /odom twist.linear.x in live_mapper when sim=false. '
+            'Use -1.0 if forward motion reports negative linear.x; use 1.0 if it matches IMU +x.',
         ),
 
         Node(
@@ -66,6 +73,7 @@ def generate_launch_description():
                 {'track_width_init_m': 1.0},
                 {'track_width_alpha': 0.97},
                 {'virtual_wall_span_deg': 24.0},
+                {'odom_linear_sign': odom_linear_sign},
             ],
         ),
 
