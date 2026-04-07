@@ -59,6 +59,9 @@ class MPCNode(Node):
                 ('pose_stale_timeout_s', 1.0),
                 ('path_stale_timeout_s', 2.0),
                 ('max_path_lateral_error_m', 2.0),
+                ('raceline_front_ratio_min', 0.65),
+                ('raceline_front_near_ratio_min', 0.70),
+                ('raceline_front_near_fraction', 0.35),
 
                 ('dt', 0.05),
                 ('horizon', 11),
@@ -170,7 +173,7 @@ class MPCNode(Node):
                 ('slack_weight', 12000.0),
 
                 # OpenCV debug
-                ('show_opencv_debug', False),
+                ('show_opencv_debug', True),
                 # When sim=False, publish the same debug canvas as sensor_msgs/Image.
                 ('publish_debug_images', True),
                 ('mpc_debug_image_topic', '/mpc/debug_image'),
@@ -191,6 +194,9 @@ class MPCNode(Node):
         self.pose_stale_timeout_s = float(self.get_parameter('pose_stale_timeout_s').value)
         self.path_stale_timeout_s = float(self.get_parameter('path_stale_timeout_s').value)
         self.max_path_lateral_error_m = float(self.get_parameter('max_path_lateral_error_m').value)
+        self.raceline_front_ratio_min = float(self.get_parameter('raceline_front_ratio_min').value)
+        self.raceline_front_near_ratio_min = float(self.get_parameter('raceline_front_near_ratio_min').value)
+        self.raceline_front_near_fraction = float(self.get_parameter('raceline_front_near_fraction').value)
 
         self.dt = float(self.get_parameter('dt').value)
         self.N = int(self.get_parameter('horizon').value)
@@ -370,6 +376,12 @@ class MPCNode(Node):
         self.last_raceline_front_ratio = 0.0
         self.last_raceline_pose_source = 'odom'
         self.last_raceline_pose_age_s = float('inf')
+        self.last_raceline_heading_err_forward_rad = float('nan')
+        self.last_raceline_heading_err_reverse_rad = float('nan')
+        self.last_raceline_match_direction = 'forward'
+        self.last_raceline_front_near_ratio = 0.0
+        self.last_raceline_local_frame_source = 'state'
+        self.last_raceline_debug_details = 'uninitialized'
 
         if self.show_opencv_debug:
             cv2.namedWindow(self.debug_window_name, cv2.WINDOW_NORMAL)
@@ -475,6 +487,25 @@ class MPCNode(Node):
                 self.last_ref_source = 'planner'
         else:
             self.last_raceline_reject_reason = 'planner_disabled'
+            self.last_raceline_front_near_ratio = 0.0
+            self.last_raceline_local_frame_source = 'none'
+            self.last_raceline_debug_details = self.format_raceline_debug(
+                reason='planner_disabled',
+                cfg_enabled=False,
+                state_ok=(self.state is not None),
+                match_pose_ok=False,
+                path_ok=False,
+                fresh_ok=False,
+                length_ok=False,
+                dist_ok=False,
+                heading_ok=False,
+                front_ok=False,
+                path_age_s=float('nan'),
+                path_len_m=float('nan'),
+                nearest_dist_m=float('nan'),
+                heading_err_rad=float('nan'),
+                front_ratio=float('nan'),
+            )
 
         if problem is None:
             problem = self.build_local_mpc_problem(goal_local, target_angle, target_distance, front_min)
@@ -513,13 +544,23 @@ class MPCNode(Node):
                 f'ema={self.solve_time_ms_ema:.2f} ms'
             )
 
+        planner_reason = 'using_planner'
+        if self.last_ref_source != 'planner':
+            planner_reason = self.last_raceline_reject_reason
+
         self.get_logger().info(
             f'cmd v={v_cmd:.3f} delta={delta_cmd:.3f}  '
             f'gap_ang={target_angle:.3f} gap_d={target_distance:.3f}  '
             f'front_min={front_min:.3f}  goal=({goal_local[0]:.3f},{goal_local[1]:.3f})  '
             f'min_width={self.last_min_width:.3f} gap_alpha={self.last_gap_alpha:.3f} '
-            f'source={self.last_ref_source}'
+            f'source={self.last_ref_source} planner_reason={planner_reason}'
         )
+
+        if self.last_ref_source != 'planner':
+            self.get_logger().info(
+                f'planner_skip reason={self.last_raceline_reject_reason} '
+                f'{self.last_raceline_debug_details}'
+            )
 
         self.publish_drive(v_cmd, delta_cmd)
 
@@ -628,18 +669,71 @@ class MPCNode(Node):
         yq = np.interp(s_wrapped, s_ext, y_ext)
         return np.column_stack((xq, yq))
 
-    def global_to_local_xy(self, points_xy: np.ndarray) -> np.ndarray:
-        if self.state is None:
-            raise ValueError('Vehicle state unavailable')
+    def global_to_local_xy(
+        self,
+        points_xy: np.ndarray,
+        origin_pose: Optional[Tuple[float, float, float]] = None,
+    ) -> np.ndarray:
+        if origin_pose is None:
+            if self.state is None:
+                raise ValueError('Vehicle state unavailable')
+            origin_x = self.state.x
+            origin_y = self.state.y
+            origin_yaw = self.state.yaw
+        else:
+            origin_x, origin_y, origin_yaw = origin_pose
 
-        dx = points_xy[:, 0] - self.state.x
-        dy = points_xy[:, 1] - self.state.y
-        c = math.cos(self.state.yaw)
-        s = math.sin(self.state.yaw)
+        dx = points_xy[:, 0] - origin_x
+        dy = points_xy[:, 1] - origin_y
+        c = math.cos(origin_yaw)
+        s = math.sin(origin_yaw)
 
         x_local = c * dx + s * dy
         y_local = -s * dx + c * dy
         return np.column_stack((x_local, y_local))
+
+    def format_raceline_debug(
+        self,
+        reason: str,
+        cfg_enabled: bool,
+        state_ok: bool,
+        match_pose_ok: bool,
+        path_ok: bool,
+        fresh_ok: bool,
+        length_ok: bool,
+        dist_ok: bool,
+        heading_ok: bool,
+        front_ok: bool,
+        path_age_s: float,
+        path_len_m: float,
+        nearest_dist_m: float,
+        heading_err_rad: float,
+        front_ratio: float,
+    ) -> str:
+        def yn(flag: bool) -> str:
+            return 'Y' if flag else 'N'
+
+        def fmt(v: float, digits: int = 2) -> str:
+            return f'{v:.{digits}f}' if np.isfinite(v) else 'nan'
+
+        return (
+            f'checks(cfg={yn(cfg_enabled)} state={yn(state_ok)} pose={yn(match_pose_ok)} '
+            f'path={yn(path_ok)} fresh={yn(fresh_ok)} len={yn(length_ok)} '
+            f'dist={yn(dist_ok)} hdg={yn(heading_ok)} front={yn(front_ok)}) '
+            f'metrics(pose_src={self.last_raceline_pose_source} '
+            f'pose_age={fmt(self.last_raceline_pose_age_s)}/{self.pose_stale_timeout_s:.2f}s '
+            f'path_age={fmt(path_age_s)}/{self.path_stale_timeout_s:.2f}s '
+            f'path_len={fmt(path_len_m)}m '
+            f'dist={fmt(nearest_dist_m)}/{self.max_path_lateral_error_m:.2f}m '
+            f'hdg={fmt(heading_err_rad)}/1.80rad '
+            f'hdg_fwd={fmt(self.last_raceline_heading_err_forward_rad)} '
+            f'hdg_rev={fmt(self.last_raceline_heading_err_reverse_rad)} '
+            f'front={fmt(front_ratio)}/{self.raceline_front_ratio_min:.2f} '
+            f'front_near={fmt(self.last_raceline_front_near_ratio)}/{self.raceline_front_near_ratio_min:.2f} '
+            f'dir={self.last_raceline_match_direction} '
+            f'frame={self.last_raceline_local_frame_source}) '
+            f'reason={reason}'
+        )
 
     def build_race_path_problem(
         self,
@@ -654,44 +748,109 @@ class MPCNode(Node):
         self.last_raceline_front_ratio = 0.0
         self.last_raceline_pose_source = 'none'
         self.last_raceline_pose_age_s = float('inf')
+        self.last_raceline_heading_err_forward_rad = float('nan')
+        self.last_raceline_heading_err_reverse_rad = float('nan')
+        self.last_raceline_match_direction = 'forward'
+        self.last_raceline_front_near_ratio = 0.0
+        self.last_raceline_local_frame_source = 'state'
+
+        check_state = (self.state is not None)
+        check_match_pose = False
+        check_path = False
+        check_fresh = False
+        check_length = False
+        check_dist = False
+        check_heading = False
+        check_front = False
+
+        path_age_s = float('inf')
+        path_len_m = float('nan')
+        nearest_dist_m = float('nan')
+        heading_err_rad = float('nan')
+        front_ratio = float('nan')
+
+        def write_debug(reason: str) -> None:
+            self.last_raceline_debug_details = self.format_raceline_debug(
+                reason=reason,
+                cfg_enabled=self.use_race_line_planner,
+                state_ok=check_state,
+                match_pose_ok=check_match_pose,
+                path_ok=check_path,
+                fresh_ok=check_fresh,
+                length_ok=check_length,
+                dist_ok=check_dist,
+                heading_ok=check_heading,
+                front_ok=check_front,
+                path_age_s=path_age_s,
+                path_len_m=path_len_m,
+                nearest_dist_m=nearest_dist_m,
+                heading_err_rad=heading_err_rad,
+                front_ratio=front_ratio,
+            )
 
         if self.state is None:
             self.last_raceline_reject_reason = 'no_state'
+            write_debug('no_state')
             return None
 
         match_pose = self.get_raceline_match_pose()
         if match_pose is None:
             self.last_raceline_reject_reason = 'no_match_pose'
+            write_debug('no_match_pose')
             return None
+        check_match_pose = True
         match_x, match_y, match_yaw = match_pose
+        local_frame_pose = (match_x, match_y, match_yaw)
+        self.last_raceline_local_frame_source = self.last_raceline_pose_source
 
         if self.race_path_xy is None or self.race_path_s is None or self.race_path_yaw is None:
             self.last_raceline_reject_reason = 'no_path'
+            write_debug('no_path')
             return None
+        check_path = True
+        path_len_m = float(self.race_path_total_s)
 
         self.last_raceline_path_age_s = self.now_seconds() - self.race_path_stamp_s
+        path_age_s = float(self.last_raceline_path_age_s)
         if self.last_raceline_path_age_s > self.path_stale_timeout_s:
             self.last_raceline_reject_reason = 'stale_path'
+            write_debug('stale_path')
             return None
+        check_fresh = True
 
         if self.race_path_total_s <= 1.0:
             self.last_raceline_reject_reason = 'path_too_short'
+            write_debug('path_too_short')
             return None
+        check_length = True
 
         pts = self.race_path_xy
         dxy = pts - np.array([match_x, match_y], dtype=float)
         dist = np.hypot(dxy[:, 0], dxy[:, 1])
         idx = int(np.argmin(dist))
         self.last_raceline_nearest_dist_m = float(dist[idx])
+        nearest_dist_m = float(self.last_raceline_nearest_dist_m)
         if self.last_raceline_nearest_dist_m > self.max_path_lateral_error_m:
             self.last_raceline_reject_reason = 'too_far_from_path'
+            write_debug('too_far_from_path')
             return None
+        check_dist = True
 
-        heading_err = abs(self.wrap_angle(float(self.race_path_yaw[idx]) - match_yaw))
-        self.last_raceline_heading_err_rad = heading_err
-        if heading_err > 1.8:
+        heading_err_fwd = abs(self.wrap_angle(float(self.race_path_yaw[idx]) - match_yaw))
+        heading_err_rev = abs(self.wrap_angle(float(self.race_path_yaw[idx]) + math.pi - match_yaw))
+        self.last_raceline_heading_err_forward_rad = float(heading_err_fwd)
+        self.last_raceline_heading_err_reverse_rad = float(heading_err_rev)
+
+        best_heading_err = min(heading_err_fwd, heading_err_rev)
+        self.last_raceline_heading_err_rad = float(best_heading_err)
+        heading_err_rad = float(best_heading_err)
+        if best_heading_err > 1.8:
             self.last_raceline_reject_reason = 'heading_mismatch'
+            write_debug('heading_mismatch')
             return None
+        check_heading = True
+
+        prefer_reverse = heading_err_rev < heading_err_fwd
 
         lookahead_x = self.lookahead_base
         lookahead_x += self.lookahead_front_gain * max(0.0, front_min)
@@ -700,19 +859,90 @@ class MPCNode(Node):
         lookahead_x = float(np.clip(lookahead_x, 0.65, self.path_x_max))
 
         s0 = float(self.race_path_s[idx])
-        s_targets = s0 + np.linspace(0.0, lookahead_x, self.N + 1)
+        min_front_count = max(4, int(self.raceline_front_ratio_min * (self.N + 1)))
+        near_front_count_window = max(3, int(self.raceline_front_near_fraction * (self.N + 1)))
 
-        global_horizon = self.interpolate_path_xy(s_targets)
-        local_horizon = self.global_to_local_xy(global_horizon)
+        if prefer_reverse:
+            direction_candidates = [
+                (-1.0, heading_err_rev, 'reverse'),
+                (1.0, heading_err_fwd, 'forward'),
+            ]
+        else:
+            direction_candidates = [
+                (1.0, heading_err_fwd, 'forward'),
+                (-1.0, heading_err_rev, 'reverse'),
+            ]
 
-        x_ref = local_horizon[:, 0]
-        y_ref = local_horizon[:, 1]
+        chosen = None
+        best_front_ratio = -1.0
+        best_front_near_ratio = -1.0
+        best_front_dir = 'forward'
+        best_front_value = float('nan')
+        best_front_near_value = float('nan')
 
-        # Reject path segments that do not project mostly in front of the car.
-        self.last_raceline_front_ratio = float(np.sum(x_ref > -0.05)) / float(max(1, len(x_ref)))
-        if int(np.sum(x_ref > -0.05)) < max(4, int(0.65 * len(x_ref))):
+        for direction_sign, direction_heading_err, direction_name in direction_candidates:
+            if direction_heading_err > 1.8:
+                continue
+
+            s_targets = s0 + direction_sign * np.linspace(0.0, lookahead_x, self.N + 1)
+            global_horizon = self.interpolate_path_xy(s_targets)
+            local_horizon = self.global_to_local_xy(global_horizon, origin_pose=local_frame_pose)
+
+            x_try = local_horizon[:, 0]
+            y_try = local_horizon[:, 1]
+
+            front_count = int(np.sum(x_try > -0.05))
+            front_ratio_try = float(front_count) / float(max(1, len(x_try)))
+            near_front_count = int(np.sum(x_try[:near_front_count_window] > -0.05))
+            near_front_ratio_try = float(near_front_count) / float(max(1, near_front_count_window))
+
+            overall_front_ok = front_count >= min_front_count
+            near_front_ok = near_front_ratio_try >= self.raceline_front_near_ratio_min
+            front_gate_ok = overall_front_ok or near_front_ok
+
+            if (
+                front_ratio_try > best_front_ratio
+                or (
+                    abs(front_ratio_try - best_front_ratio) <= 1e-9
+                    and near_front_ratio_try > best_front_near_ratio
+                )
+            ):
+                best_front_ratio = front_ratio_try
+                best_front_near_ratio = near_front_ratio_try
+                best_front_dir = direction_name
+                best_front_value = front_ratio_try
+                best_front_near_value = near_front_ratio_try
+
+            if front_gate_ok:
+                chosen = (
+                    direction_name,
+                    x_try,
+                    y_try,
+                    front_ratio_try,
+                    near_front_ratio_try,
+                    direction_heading_err,
+                )
+                break
+
+        if chosen is None:
+            self.last_raceline_match_direction = best_front_dir
+            self.last_raceline_front_ratio = float(best_front_value) if np.isfinite(best_front_value) else 0.0
+            self.last_raceline_front_near_ratio = (
+                float(best_front_near_value) if np.isfinite(best_front_near_value) else 0.0
+            )
+            front_ratio = float(best_front_value)
             self.last_raceline_reject_reason = 'path_not_in_front'
+            write_debug('path_not_in_front')
             return None
+
+        chosen_direction, x_ref, y_ref, chosen_front_ratio, chosen_front_near_ratio, chosen_heading_err = chosen
+        self.last_raceline_match_direction = chosen_direction
+        self.last_raceline_front_ratio = float(chosen_front_ratio)
+        self.last_raceline_front_near_ratio = float(chosen_front_near_ratio)
+        self.last_raceline_heading_err_rad = float(chosen_heading_err)
+        heading_err_rad = float(chosen_heading_err)
+        front_ratio = float(chosen_front_ratio)
+        check_front = True
 
         x_ref = np.maximum.accumulate(x_ref)
         x_ref = x_ref - x_ref[0]
@@ -781,8 +1011,9 @@ class MPCNode(Node):
         self.last_ref = z_ref.copy()
         self.last_path_horizon_local = np.column_stack((x_ref, y_ref))
         self.last_raceline_reject_reason = 'ok'
+        write_debug('ok')
 
-        all_local = self.global_to_local_xy(self.race_path_xy)
+        all_local = self.global_to_local_xy(self.race_path_xy, origin_pose=local_frame_pose)
         keep = (
             (all_local[:, 0] >= -1.0)
             & (all_local[:, 0] <= self.display_x_max)
@@ -1833,7 +2064,12 @@ class MPCNode(Node):
             f'age={self.last_raceline_path_age_s:.2f}s '
             f'dist={self.last_raceline_nearest_dist_m:.2f}m '
             f'hdg={self.last_raceline_heading_err_rad:.2f}rad '
-            f'front={self.last_raceline_front_ratio:.2f} '
+            f'hdg_fwd={self.last_raceline_heading_err_forward_rad:.2f}rad '
+            f'hdg_rev={self.last_raceline_heading_err_reverse_rad:.2f}rad '
+            f'front={self.last_raceline_front_ratio:.2f}/{self.raceline_front_ratio_min:.2f} '
+            f'front_near={self.last_raceline_front_near_ratio:.2f}/{self.raceline_front_near_ratio_min:.2f} '
+            f'dir={self.last_raceline_match_direction} '
+            f'frame={self.last_raceline_local_frame_source} '
             f'pose={self.last_raceline_pose_source} '
             f'pose_age={self.last_raceline_pose_age_s:.2f}s',
             f'display_x={self.display_x_max:.1f} planner_x={self.path_x_max:.1f} '
